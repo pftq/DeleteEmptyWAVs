@@ -6,9 +6,9 @@ Files are sent to the Recycle Bin, not permanently deleted.
 """
 
 import os
-import wave
 import array
 import math
+import struct
 
 try:
     from send2trash import send2trash
@@ -22,6 +22,122 @@ SILENCE_THRESHOLD_DB = -115  # Files at or below this level are considered silen
 
 CHUNK_SIZE = 1024 * 1024  # 1MB chunks for fast reading
 
+WAVE_FORMAT_PCM = 0x0001
+WAVE_FORMAT_IEEE_FLOAT = 0x0003
+WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+PCM_SUBFORMAT_GUID = b'\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71'
+FLOAT_SUBFORMAT_GUID = b'\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71'
+
+
+def read_wav_metadata(filepath):
+    """
+    Read the WAV fmt/data chunk metadata needed for sample scanning.
+
+    Python's wave module rejects IEEE float WAV files, so this parser handles
+    PCM and float RIFF/WAVE files directly.
+    """
+    with open(filepath, 'rb') as f:
+        riff = f.read(12)
+        if len(riff) != 12 or riff[:4] != b'RIFF' or riff[8:12] != b'WAVE':
+            raise ValueError("not a RIFF/WAVE file")
+
+        fmt_data = None
+        data_offset = None
+        data_size = None
+
+        while True:
+            chunk_header = f.read(8)
+            if len(chunk_header) == 0:
+                break
+            if len(chunk_header) != 8:
+                raise ValueError("truncated chunk header")
+
+            chunk_id, chunk_size = struct.unpack('<4sI', chunk_header)
+            chunk_data_offset = f.tell()
+
+            if chunk_id == b'fmt ':
+                fmt_data = f.read(chunk_size)
+            elif chunk_id == b'data':
+                data_offset = chunk_data_offset
+                data_size = chunk_size
+                f.seek(chunk_size, os.SEEK_CUR)
+            else:
+                f.seek(chunk_size, os.SEEK_CUR)
+
+            if chunk_size % 2:
+                f.seek(1, os.SEEK_CUR)
+
+            if fmt_data is not None and data_offset is not None:
+                break
+
+        if fmt_data is None:
+            raise ValueError("missing fmt chunk")
+        if data_offset is None or data_size is None:
+            raise ValueError("missing data chunk")
+        if len(fmt_data) < 16:
+            raise ValueError("invalid fmt chunk")
+
+        audio_format, n_channels, _, _, block_align, bits_per_sample = struct.unpack(
+            '<HHIIHH', fmt_data[:16]
+        )
+
+        if audio_format == WAVE_FORMAT_EXTENSIBLE:
+            if len(fmt_data) < 40:
+                raise ValueError("invalid extensible fmt chunk")
+            subformat_guid = fmt_data[24:40]
+            if subformat_guid == PCM_SUBFORMAT_GUID:
+                audio_format = WAVE_FORMAT_PCM
+            elif subformat_guid == FLOAT_SUBFORMAT_GUID:
+                audio_format = WAVE_FORMAT_IEEE_FLOAT
+
+        if n_channels <= 0:
+            raise ValueError("invalid channel count")
+        if bits_per_sample % 8 != 0:
+            raise ValueError(f"unsupported bits per sample: {bits_per_sample}")
+
+        sample_width = bits_per_sample // 8
+        if block_align == 0:
+            block_align = n_channels * sample_width
+
+        return {
+            'audio_format': audio_format,
+            'n_channels': n_channels,
+            'sample_width': sample_width,
+            'block_align': block_align,
+            'data_offset': data_offset,
+            'data_size': data_size,
+        }
+
+
+def get_sample_reader(metadata):
+    audio_format = metadata['audio_format']
+    sample_width = metadata['sample_width']
+
+    if audio_format == WAVE_FORMAT_IEEE_FLOAT and sample_width == 4:
+        return {
+            'typecode': 'f',
+            'max_val': 1.0,
+            'center': 0,
+            'is_float': True,
+        }
+
+    if audio_format != WAVE_FORMAT_PCM:
+        print(f"  Unsupported WAV format: {audio_format}")
+        return None
+
+    if sample_width == 1:
+        # 8-bit unsigned PCM
+        return {'typecode': 'B', 'max_val': 127, 'center': 128, 'is_float': False}
+    if sample_width == 2:
+        return {'typecode': 'h', 'max_val': 32767, 'center': 0, 'is_float': False}
+    if sample_width == 3:
+        return {'typecode': None, 'max_val': 8388607, 'center': 0, 'is_float': False}
+    if sample_width == 4:
+        return {'typecode': 'i', 'max_val': 2147483647, 'center': 0, 'is_float': False}
+
+    print(f"  Unsupported sample width: {sample_width}")
+    return None
+
 
 def get_peak_db(filepath):
     """
@@ -34,51 +150,35 @@ def get_peak_db(filepath):
         Returns (None, None) if the file couldn't be read
     """
     try:
-        with wave.open(filepath, 'rb') as wav:
-            n_frames = wav.getnframes()
+        metadata = read_wav_metadata(filepath)
+        reader = get_sample_reader(metadata)
+        if reader is None:
+            return (None, None)
 
-            # Empty file (no frames) is considered empty
-            if n_frames == 0:
-                return (float('-inf'), True)
+        sample_width = metadata['sample_width']
+        data_size = metadata['data_size']
+        block_align = metadata['block_align']
+        typecode = reader['typecode']
+        max_val = reader['max_val']
+        center = reader['center']
+        is_float = reader['is_float']
 
-            n_channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
+        # Empty file (no frames) is considered empty
+        if data_size == 0:
+            return (float('-inf'), True)
 
-            # Determine array typecode and max value based on sample width
-            if sample_width == 1:
-                # 8-bit unsigned
-                typecode = 'B'
-                max_val = 127  # Centered at 128
-                center = 128
-            elif sample_width == 2:
-                # 16-bit signed
-                typecode = 'h'
-                max_val = 32767
-                center = 0
-            elif sample_width == 4:
-                # 32-bit signed
-                typecode = 'i'
-                max_val = 2147483647
-                center = 0
-            elif sample_width == 3:
-                # 24-bit - handle specially (no native array type)
-                typecode = None
-                max_val = 8388607
-                center = 0
-            else:
-                print(f"  Unsupported sample width: {sample_width}")
-                return (None, None)
+        peak_amplitude = 0.0 if is_float else 0
+        is_all_zero = True
 
-            peak_amplitude = 0
-            is_all_zero = True
+        bytes_per_chunk = max(block_align, (CHUNK_SIZE // block_align) * block_align)
+        bytes_read = 0
 
-            # Read in chunks
-            frames_per_chunk = CHUNK_SIZE // (n_channels * sample_width)
-            frames_read = 0
+        with open(filepath, 'rb') as wav_file:
+            wav_file.seek(metadata['data_offset'])
 
-            while frames_read < n_frames:
-                chunk_frames = min(frames_per_chunk, n_frames - frames_read)
-                raw_data = wav.readframes(chunk_frames)
+            while bytes_read < data_size:
+                chunk_size = min(bytes_per_chunk, data_size - bytes_read)
+                raw_data = wav_file.read(chunk_size)
                 if not raw_data:
                     break
 
@@ -98,7 +198,15 @@ def get_peak_db(filepath):
                     samples = array.array(typecode)
                     samples.frombytes(raw_data)
 
-                    if center == 0:
+                    if is_float:
+                        for sample in samples:
+                            if not math.isfinite(sample):
+                                return (0.0, False)
+                            amplitude = abs(sample)
+                            if amplitude != 0.0:
+                                is_all_zero = False
+                            peak_amplitude = max(peak_amplitude, amplitude)
+                    elif center == 0:
                         # For signed formats, use min/max directly
                         chunk_min = min(samples)
                         chunk_max = max(samples)
@@ -113,7 +221,7 @@ def get_peak_db(filepath):
                             is_all_zero = False
                         peak_amplitude = max(peak_amplitude, abs(chunk_min), abs(chunk_max))
 
-                frames_read += chunk_frames
+                bytes_read += len(raw_data)
 
             # Convert to dB
             if peak_amplitude == 0:
@@ -123,9 +231,6 @@ def get_peak_db(filepath):
 
             return (peak_db, is_all_zero)
 
-    except wave.Error as e:
-        print(f"  Error reading {filepath}: {e}")
-        return (None, None)
     except Exception as e:
         print(f"  Error processing {filepath}: {e}")
         return (None, None)
@@ -140,46 +245,36 @@ def is_silent_fast(filepath):
         True if silent, False if not silent, None on error
     """
     try:
-        with wave.open(filepath, 'rb') as wav:
-            n_frames = wav.getnframes()
+        metadata = read_wav_metadata(filepath)
+        reader = get_sample_reader(metadata)
+        if reader is None:
+            return None
 
-            if n_frames == 0:
-                return True
+        sample_width = metadata['sample_width']
+        data_size = metadata['data_size']
+        block_align = metadata['block_align']
+        typecode = reader['typecode']
+        max_val = reader['max_val']
+        center = reader['center']
+        is_float = reader['is_float']
 
-            n_channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
+        if data_size == 0:
+            return True
 
-            # Determine array typecode and max value based on sample width
-            if sample_width == 1:
-                typecode = 'B'
-                max_val = 127
-                center = 128
-            elif sample_width == 2:
-                typecode = 'h'
-                max_val = 32767
-                center = 0
-            elif sample_width == 4:
-                typecode = 'i'
-                max_val = 2147483647
-                center = 0
-            elif sample_width == 3:
-                typecode = None
-                max_val = 8388607
-                center = 0
-            else:
-                print(f"  Unsupported sample width: {sample_width}")
-                return None
+        # Calculate amplitude threshold from dB threshold
+        threshold_amplitude = max_val * (10 ** (SILENCE_THRESHOLD_DB / 20))
+        if not is_float:
+            threshold_amplitude = int(threshold_amplitude)
 
-            # Calculate amplitude threshold from dB threshold
-            threshold_amplitude = int(max_val * (10 ** (SILENCE_THRESHOLD_DB / 20)))
+        bytes_per_chunk = max(block_align, (CHUNK_SIZE // block_align) * block_align)
+        bytes_read = 0
 
-            # Read in chunks with early exit
-            frames_per_chunk = CHUNK_SIZE // (n_channels * sample_width)
-            frames_read = 0
+        with open(filepath, 'rb') as wav_file:
+            wav_file.seek(metadata['data_offset'])
 
-            while frames_read < n_frames:
-                chunk_frames = min(frames_per_chunk, n_frames - frames_read)
-                raw_data = wav.readframes(chunk_frames)
+            while bytes_read < data_size:
+                chunk_size = min(bytes_per_chunk, data_size - bytes_read)
+                raw_data = wav_file.read(chunk_size)
                 if not raw_data:
                     break
 
@@ -197,24 +292,26 @@ def is_silent_fast(filepath):
                     samples = array.array(typecode)
                     samples.frombytes(raw_data)
 
-                    if center == 0:
+                    if is_float:
+                        for sample in samples:
+                            if not math.isfinite(sample) or abs(sample) > threshold_amplitude:
+                                return False
+                    elif center == 0:
                         chunk_min = min(samples)
                         chunk_max = max(samples)
+                        # Early exit if any sample exceeds threshold
+                        if abs(chunk_min) > threshold_amplitude or chunk_max > threshold_amplitude:
+                            return False
                     else:
                         chunk_min = min(samples) - center
                         chunk_max = max(samples) - center
+                        if abs(chunk_min) > threshold_amplitude or abs(chunk_max) > threshold_amplitude:
+                            return False
 
-                    # Early exit if any sample exceeds threshold
-                    if abs(chunk_min) > threshold_amplitude or chunk_max > threshold_amplitude:
-                        return False
-
-                frames_read += chunk_frames
+                bytes_read += len(raw_data)
 
             return True
 
-    except wave.Error as e:
-        print(f"  Error reading {filepath}: {e}")
-        return None
     except Exception as e:
         print(f"  Error processing {filepath}: {e}")
         return None
